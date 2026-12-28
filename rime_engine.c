@@ -102,7 +102,7 @@ rime_engine *im_engine_new() {
 	RimeApi *api = engine->api;
 
 	RIME_STRUCT_INIT(RimeTraits, engine->traits);
-	engine->traits.shared_data_dir = "/share/rime-data";
+	engine->traits.shared_data_dir = "/usr/share/rime-data";
 
 	const gchar *config_dir = g_get_user_config_dir();
 	if (config_dir == NULL) {

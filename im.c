@@ -44,6 +44,43 @@ static xkb_mod_mask_t rime_modifiers(struct xkb_state *xkb_state) {
 	return mods;
 }
 
+// delay_ms == 0 disarms the timer
+static void im_repeat_set(struct wlpinyin_state *state,
+													int delay_ms,
+													int interval_ms) {
+	struct itimerspec its = {0};
+	its.it_value.tv_sec = delay_ms / 1000;
+	its.it_value.tv_nsec = (long)(delay_ms % 1000) * 1000000L;
+	its.it_interval.tv_sec = interval_ms / 1000;
+	its.it_interval.tv_nsec = (long)(interval_ms % 1000) * 1000000L;
+	timerfd_settime(state->repeat_fd, 0, &its, NULL);
+}
+
+static bool im_press_key(struct wlpinyin_state *state, xkb_keysym_t keysym) {
+	xkb_mod_mask_t mods = rime_modifiers(state->xkb_state);
+	if (!im_engine_key(state->engine, keysym, mods))
+		return false;
+
+	im_panel_update(state);
+	const char *commit = im_engine_commit(state->engine);
+	if (strlen(commit) > 0)
+		im_send_text(state, commit);
+	zwp_input_method_v2_commit(state->input_method, state->im_serial);
+	return true;
+}
+
+static void im_handle_repeat(struct wlpinyin_state *state) {
+	if (!im_press_key(state, state->repeat_keysym)) {
+		// rime no longer wants the key: hand it over to the application,
+		// which repeats it by itself until the real release is forwarded
+		im_repeat_set(state, 0, 0);
+		zwp_virtual_keyboard_v1_key(state->virtual_keyboard, get_miliseconds(),
+																state->repeat_keycode,
+																WL_KEYBOARD_KEY_STATE_PRESSED);
+	}
+	wl_display_flush(state->display);
+}
+
 static void im_handle_key(struct wlpinyin_state *state,
 													struct wlpinyin_key *keynode) {
 	if (state->xkb_state == NULL)
@@ -53,24 +90,38 @@ static void im_handle_key(struct wlpinyin_state *state,
 	if (state->im_activated && state->im_enabled) {
 		if (im_toggle(state->xkb_state, keynode->xkb_keysym, keynode->pressed)) {
 			im_engine_toggle(state->engine);
-			handled = true;
-		}
-
-		if (!handled && keynode->pressed) {
-			xkb_mod_mask_t mods = rime_modifiers(state->xkb_state);
-			handled = im_engine_key(state->engine, keynode->xkb_keysym, mods);
-		}
-
-		if (handled) {
 			im_panel_update(state);
 			const char *commit = im_engine_commit(state->engine);
 			if (strlen(commit) > 0)
 				im_send_text(state, commit);
 			zwp_input_method_v2_commit(state->input_method, state->im_serial);
+			handled = true;
+		}
+
+		// a new press, or releasing the repeating key, ends the repeat
+		if (keynode->pressed || keynode->keycode == state->repeat_keycode)
+			im_repeat_set(state, 0, 0);
+
+		if (!handled && keynode->pressed) {
+			handled = im_press_key(state, keynode->xkb_keysym);
+			if (handled && state->repeat_rate > 0 && state->repeat_delay > 0 &&
+					xkb_keymap_key_repeats(state->xkb_keymap, keynode->keycode + 8)) {
+				state->repeat_keycode = keynode->keycode;
+				state->repeat_keysym = keynode->xkb_keysym;
+				int interval = 1000 / state->repeat_rate;
+				im_repeat_set(state, state->repeat_delay, interval > 0 ? interval : 1);
+			}
+		} else if (!keynode->pressed &&
+							 keynode->xkb_keysym == XKB_KEY_BackSpace) {
+			// wanxiang's backspace limit needs to see the release (1 << 30 is
+			// rime's release mask). Other releases are not passed on, so that
+			// rime's ascii_composer does not react to Shift a second time.
+			im_engine_key(state->engine, keynode->xkb_keysym,
+										rime_modifiers(state->xkb_state) | (1u << 30));
 		}
 	}
 
-	if (!handled) {
+	if (!handled || keynode->xkb_keysym == XKB_KEY_Shift_L || keynode->xkb_keysym == XKB_KEY_Shift_R) {
 #ifndef NDEBUG
 		char buf[512] = {0};
 		xkb_keysym_get_name(keynode->xkb_keysym, buf, sizeof buf);
@@ -118,6 +169,17 @@ static void handle_keymap(
 	munmap(keymap_string, size);
 
 	zwp_virtual_keyboard_v1_keymap(state->virtual_keyboard, format, fd, size);
+}
+
+static void handle_repeat_info(
+		void *data,
+		struct zwp_input_method_keyboard_grab_v2 *zwp_input_method_keyboard_grab_v2,
+		int32_t rate,
+		int32_t delay) {
+	UNUSED(zwp_input_method_keyboard_grab_v2);
+	struct wlpinyin_state *state = data;
+	state->repeat_rate = rate;
+	state->repeat_delay = delay;
 }
 
 static void handle_key(
@@ -179,6 +241,7 @@ static void handle_deactivate(void *data,
 	UNUSED(zwp_input_method_v2);
 	struct wlpinyin_state *state = data;
 	wlpinyin_dbg("ev_deactive");
+	im_repeat_set(state, 0, 0);
 	im_engine_reset(state->engine);
 	im_panel_update(state);
 	state->im_activated = false;
@@ -236,6 +299,8 @@ struct wlpinyin_state *im_setup(int signalfd, struct wl_display *display) {
 	state->signalfd = signalfd;
 	state->display = display;
 	state->im_enabled = true;
+	state->repeat_fd =
+			timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
 #ifdef ENABLE_POPUP
 	/* Must run before any other goto clean: leaves either a valid fd or -1,
 	 * so im_destroy never closes the calloc-zeroed field (stdin). */
@@ -287,9 +352,7 @@ struct wlpinyin_state *im_setup(int signalfd, struct wl_display *display) {
 					.keymap = handle_keymap,
 					.key = handle_key,
 					.modifiers = handle_modifiers,
-					.repeat_info =
-							(void (*)(void *, struct zwp_input_method_keyboard_grab_v2 *,
-												int32_t, int32_t))noop,
+					.repeat_info = handle_repeat_info,
 			};
 	zwp_input_method_keyboard_grab_v2_add_listener(
 			state->input_method_keyboard_grab, &im_activate_listener, state);
@@ -325,6 +388,11 @@ struct wlpinyin_state *im_setup(int signalfd, struct wl_display *display) {
 		goto clean;
 	}
 
+	if (state->repeat_fd < 0) {
+		wlpinyin_err("failed to create repeat timer: %s", strerror(errno));
+		goto clean;
+	}
+
 	if (rpc_init(state) != 0) {
 		wlpinyin_err("failed to setup rpc socket");
 		goto clean;
@@ -355,6 +423,7 @@ int im_loop(struct wlpinyin_state *state) {
 		fd_rpc_listen,
 		fd_rpc_client,
 		fd_retry_timer,
+		fd_repeat_timer,
 		fd_max,
 	};
 
@@ -377,6 +446,9 @@ int im_loop(struct wlpinyin_state *state) {
 	fds[fd_retry_timer].fd = state->retry_timerfd;
 	fds[fd_retry_timer].events = POLLIN;
 #endif
+
+	fds[fd_repeat_timer].fd = state->repeat_fd;
+	fds[fd_repeat_timer].events = POLLIN;
 
 	while (running) {
 		// Update RPC client fd
@@ -417,6 +489,14 @@ int im_loop(struct wlpinyin_state *state) {
 		}
 #endif
 
+		// Key repeat. The read fails if the timer was disarmed just above.
+		if (fds[fd_repeat_timer].revents & POLLIN) {
+			uint64_t expirations;
+			if (read(state->repeat_fd, &expirations, sizeof(expirations)) ==
+					sizeof(expirations))
+				im_handle_repeat(state);
+		}
+
 		// Handle RPC client data first (process pending data before accepting new
 		// connection)
 		if (fds[fd_rpc_client].fd != -1 &&
@@ -438,6 +518,9 @@ int im_destroy(struct wlpinyin_state *state) {
 	if (state->retry_timerfd >= 0)
 		close(state->retry_timerfd);
 #endif
+
+	if (state->repeat_fd >= 0)
+		close(state->repeat_fd);
 
 	if (state->input_method_keyboard_grab != NULL)
 		zwp_input_method_keyboard_grab_v2_release(

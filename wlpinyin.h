@@ -32,6 +32,13 @@ struct engine;
 
 struct wlpinyin_state {
 	int signalfd;
+
+	// key repeat for keys consumed by rime
+	int repeat_fd;
+	int32_t repeat_rate;
+	int32_t repeat_delay;
+	uint32_t repeat_keycode;
+	xkb_keysym_t repeat_keysym;
 	struct wl_display *display;
 
 	struct wl_seat *seat;

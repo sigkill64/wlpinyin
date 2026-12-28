@@ -26,7 +26,7 @@ int im_panel_update(struct wlpinyin_state *state) {
 		return 0;
 	}
 
-	bufptr += snprintf(&buf[bufptr], sizeof buf - bufptr, "[%d] ", ctx.page_no);
+//	bufptr += snprintf(&buf[bufptr], sizeof buf - bufptr, "[%d] ", ctx.page_no);
 	int preedit_begin = bufptr + preedit.begin;
 	int preedit_end = bufptr + preedit.end;
 	bufptr += snprintf(&buf[bufptr], sizeof buf - bufptr, "%s", preedit.text);
