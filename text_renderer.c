@@ -31,7 +31,7 @@ int im_panel_update(struct wlpinyin_state *state) {
 	int preedit_end = bufptr + preedit.end;
 	bufptr += snprintf(&buf[bufptr], sizeof buf - bufptr, "%s", preedit.text);
 
-	im_engine_cand_begin(state->engine, 0);
+	im_engine_cand_begin(state->engine, ctx.page_no * ctx.page_size);
 	for (int i = 0; i < ctx.page_size && im_engine_cand_next(state->engine);
 			 i++) {
 		bool highlighted = i == ctx.highlighted_index;
